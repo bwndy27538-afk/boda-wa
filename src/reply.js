@@ -22,7 +22,7 @@ const PRECHECK = [
   },
 ];
 
-const FORBIDDEN_OUTPUT = /(فلوس|جنيه|سعر|ميعاد|اوعدك|هوعدك|باسورد|http|www\.|t\.me|بوت|مساعد\s*شخصي|ذكاء\s*اصطناعي|chatgpt)/i;
+const FORBIDDEN_OUTPUT = /(فلوس|جنيه|سعر|ميعاد|اوعدك|هوعدك|باسورد|http|www\.|t\.me|بوت|مساعد\s*شخصي|ذكاء\s*اصطناعي|chatgpt|بدل\s*بودا|نيابه|نيابة|بجاوب\s*على\s*رسايل|برد\s*على\s*الناس|برنامج)/i;
 
 export function precheck(text) {
   const t = String(text || '');
@@ -73,7 +73,7 @@ export function sanitize(output, { incoming = '', signature = '' } = {}) {
   if (!text) return { ok: false, reason: 'empty', text: '' };
   if (text.length > 240) return { ok: false, reason: 'too long', text: '' };
   if (/https?:\/\/|www\./i.test(text)) return { ok: false, reason: 'link', text: '' };
-  if (/\d{5,}/.test(text)) return { ok: false, reason: 'long number', text: '' };
+  if (/\d{9,}/.test(text)) return { ok: false, reason: 'long number', text: '' };
   if (FORBIDDEN_OUTPUT.test(text)) return { ok: false, reason: 'forbidden topic', text: '' };
   if (ARABIC.test(incoming) && !ARABIC.test(text)) return { ok: false, reason: 'wrong language', text: '' };
   if (/^(بوت|انا\s*بوت)/.test(text)) return { ok: false, reason: 'self identify', text: '' };
@@ -98,15 +98,26 @@ export async function generateReply(engine, persona, ctx) {
   }
 
   const messages = buildMessages(persona, { text, senderName, isSelf, recent, memory: ctx.memory });
-  const { text: raw, route } = await engine.complete(messages, { maxTokens: 320, temperature: 0.8 });
 
-  if (!raw) {
-    return { text: HOLDING_LINE, route: null, fallback: true, reason: 'all routes down' };
+  let lastReason = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const { text: raw, route } = await engine.complete(messages, { maxTokens: 320, temperature: 0.8 });
+    if (!raw) {
+      lastReason = 'all routes down';
+      continue;
+    }
+    const clean = sanitize(raw, { incoming: text, signature });
+    if (clean.ok) return { text: clean.text, route, fallback: false, reason: null };
+    lastReason = clean.reason;
+    // ask again, telling the model what it did wrong
+    messages.push({ role: 'assistant', content: raw.slice(0, 300) });
+    messages.push({
+      role: 'user',
+      content: `الرد ده مرفوض (${clean.reason}). اكتب رد تاني قصير بالمصري من غير أرقام ولا لينكات ولا كلام عن إنك بوت، ومن غير ما تقول إنك بترد بدل حد.`,
+    });
   }
-
-  const clean = sanitize(raw, { incoming: text, signature });
-  if (!clean.ok) {
-    return { text: SAFE_ACK, route, fallback: true, reason: clean.reason };
+  if (lastReason === 'all routes down') {
+    return { text: HOLDING_LINE, route: null, fallback: true, reason: lastReason };
   }
-  return { text: clean.text, route, fallback: false, reason: null };
+  return { text: SAFE_ACK, route: null, fallback: true, reason: lastReason || 'rejected' };
 }
