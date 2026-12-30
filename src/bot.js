@@ -1,4 +1,5 @@
 import makeWASocket, {
+  useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
   isJidGroup,
@@ -15,7 +16,6 @@ import { parseControl } from './commands.js';
 import { generateReply, loadPersona } from './reply.js';
 import { ReplyEngine } from './providers.js';
 import { ChatMemory } from './memory.js';
-import { useSingleFileAuthState, migrateMultiFile } from './authstate.js';
 
 const MAX_AGE_SECONDS = Number(process.env.MAX_AGE_SECONDS || 150);
 const MIN_GAP_MS = Number(process.env.MIN_GAP_MS || 5000);
@@ -90,10 +90,7 @@ export class Bridge {
   }
 
   async connect() {
-    const authFile = path.join(this.cfg.dataDir, 'auth.json');
-    migrateMultiFile(this.cfg.authDir, authFile);
-    const { state, saveCreds } = await useSingleFileAuthState(authFile);
-    this.authFile = authFile;
+    const { state, saveCreds } = await useMultiFileAuthState(this.cfg.authDir);
     let version;
     try {
       ({ version } = await fetchLatestBaileysVersion());
@@ -127,11 +124,6 @@ export class Bridge {
         this.store.state.meta = { ...(this.store.state.meta || {}), phone: this.phone, connectedAt: new Date().toISOString() };
         this.store.saveState();
         this.store.addEvent({ kind: 'control', event: 'connected', text: `connected as ${this.phone}` });
-        try {
-          if (this.authFile && fs.existsSync(this.cfg.authDir)) fs.rmSync(this.cfg.authDir, { recursive: true, force: true });
-        } catch {
-          /* disk cleanup only */
-        }
         console.log(`[bridge] connected as ${this.phone}`);
       }
       if (connection === 'close') {
