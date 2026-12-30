@@ -165,14 +165,23 @@ test('auto replies in his voice with the signature, in the same turn', async () 
   assert.equal(out.route, 'fake');
 });
 
-test('money and meeting questions never reach the model', async () => {
+test('money and meeting questions are answered now that topic blocking is off', async () => {
   let called = 0;
-  const engine = { complete: async () => { called += 1; return { text: 'ابعت ٥٠٠ جنيه', route: 'fake' }; }, status: () => [] };
+  const engine = { complete: async () => { called += 1; return { text: 'هبعتلك بكرة', route: 'fake' }; }, status: () => [] };
   const { store, bridge } = makeBridge({ autoReply: true, engine });
   await bridge.handleMessage(msg({ jid: FRIEND, text: 'هبعتلك الفلوس امتى؟' }));
   const out = store.listEvents(0, 50).find((e) => e.kind === 'outbound');
-  assert.equal(called, 0);
-  assert.ok(out.text.includes('هشوف الرسالة دي'));
+  assert.equal(called, 1);
+  assert.ok(out.text.startsWith('هبعتلك بكرة'));
+});
+
+test('a muted chat is still read into memory, it just is not answered', async () => {
+  const { store, bridge } = makeBridge({ autoReply: true });
+  await bridge.handleMessage(msg({ jid: FRIEND, text: 'اسكت ي بودا', fromMe: true }));
+  await bridge.handleMessage(msg({ jid: FRIEND, text: 'انا ساكن في الزقازيق' }));
+  const block = bridge.memory.promptBlock(FRIEND);
+  assert.ok(block.turns.some((t) => t.content.includes('الزقازيق')), JSON.stringify(block.turns));
+  assert.equal(store.listEvents(0, 60).filter((e) => e.kind === 'outbound' && e.chat_id === FRIEND && !e.text.includes('سكتت')).length, 0);
 });
 
 test('a muted chat gets logged but not answered', async () => {

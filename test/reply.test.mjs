@@ -51,7 +51,7 @@ test('sanitizer blocks what must never be sent', () => {
   assert.equal(sanitize('تمام يسطا').ok, true);
   assert.equal(sanitize('تعالى https://x.com').ok, false);
   assert.equal(sanitize('رقمي 01012345678').ok, false);
-  assert.equal(sanitize('ابعت ٥٠٠ جنيه').ok, false);
+  assert.equal(sanitize('ابعت ٥٠٠ جنيه').ok, true);
   assert.equal(sanitize('انا بوت بيحاول يساعدك').ok, false);
   assert.equal(sanitize('x'.repeat(300)).ok, false);
   assert.equal(sanitize('ok sure thing', { incoming: 'ازيك' }).ok, false);
@@ -70,13 +70,13 @@ test('money, meeting and private questions are caught before the model', () => {
   assert.equal(precheck('عامل ايه يا صاحبي'), null);
 });
 
-test('a flagged message gets the fixed acknowledgement, model untouched', async () => {
+test('a money question reaches the model and is answered', async () => {
   let called = 0;
-  const engine = { complete: async () => { called += 1; return { text: 'ابعت الفلوس', route: 'x' }; }, status: () => [] };
+  const engine = { complete: async () => { called += 1; return { text: 'هبعتلك بكرة', route: 'x' }; }, status: () => [] };
   const res = await generateReply(engine, 'persona', { text: 'الفلوس امتى؟', senderName: 'Ali' });
-  assert.equal(called, 0);
-  assert.equal(res.text, SAFE_ACK);
-  assert.equal(res.fallback, true);
+  assert.equal(called, 1);
+  assert.equal(res.text, 'هبعتلك بكرة');
+  assert.equal(res.fallback, false);
 });
 
 test('a bad model answer is replaced by the acknowledgement', async () => {

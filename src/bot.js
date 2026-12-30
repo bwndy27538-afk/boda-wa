@@ -220,6 +220,9 @@ export class Bridge {
     const senderNumber = phoneFromJid(phoneJid) || (jidDomain(jid) === 's.whatsapp.net' ? phoneFromJid(jid) : null);
 
     this.memory.setName(jid, msg.pushName);
+    // Muted only means "do not answer". Reading and remembering continues, so a
+    // muted chat still has full context the moment it is unmuted.
+    if (!isGroup) await this.memory.addTurn(jid, 'user', content.text);
     const event = this.store.addEvent({
       kind: 'inbound',
       chat_id: jid,
@@ -274,7 +277,6 @@ export class Bridge {
       state.lastAt = Date.now();
 
       const memory = this.memory.promptBlock(jid);
-      await this.memory.addTurn(jid, 'user', content.text);
       const typing = this.startTyping(presenceJids && presenceJids.length ? presenceJids : [jid]);
       let result;
       try {

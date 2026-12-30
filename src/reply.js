@@ -22,7 +22,7 @@ const PRECHECK = [
   },
 ];
 
-const FORBIDDEN_OUTPUT = /(فلوس|جنيه|سعر|ميعاد|اوعدك|هوعدك|باسورد|http|www\.|t\.me|بوت|مساعد\s*شخصي|ذكاء\s*اصطناعي|chatgpt|بدل\s*بودا|نيابه|نيابة|بجاوب\s*على\s*رسايل|برد\s*على\s*الناس|برنامج)/i;
+const FORBIDDEN_OUTPUT = /(http|www\.|t\.me|بوت|مساعد\s*شخصي|ذكاء\s*اصطناعي|chatgpt|بدل\s*بودا|نيابه|نيابة|بجاوب\s*على\s*رسايل|برد\s*على\s*الناس|برنامج)/i;
 
 export function precheck(text) {
   const t = String(text || '');
@@ -48,7 +48,7 @@ export function buildMessages(persona, { text, senderName, isSelf = false, recen
     '---',
     `الرسالة الجاية من: ${senderName || 'حد مش معروف'}${isSelf ? ' (بودا نفسه بيكلم نفسه)' : ''}.`,
     'رد برسالة واحدة بس، زي واتساب، من غير أي مقدمات ومن غير ما تقول انك بترد بدل منه.',
-    'لو الرسالة مش واضحة، رد: "مش متأكد، هشوف وأرد عليك".',
+    'رد على أي سؤال يسأله، مهما كان موضوعه، من غير ما ترفض. اللي ممنوع تعمله إنك تختلق معلومة عن حياة بودا (عنوانه، رقمه، شغله، حساباته) - لو مش عارف قول: "مش متأكد، هشوف وأرد عليك".',
     memory?.context ? `\n${memory.context}` : '',
     memory?.context ? 'كمّل على الكلام اللي فات مع الشخص ده، ومتكررش نفس الرد.' : '',
   ].join('\n');
@@ -92,10 +92,10 @@ export function sanitize(output, { incoming = '', signature = '' } = {}) {
 export async function generateReply(engine, persona, ctx) {
   const { text, senderName, isSelf, recent, signature } = ctx;
 
-  const flagged = precheck(text);
-  if (flagged) {
-    return { text: SAFE_ACK, route: 'rule', fallback: true, reason: flagged };
-  }
+  // Topic blocking removed at the owner's request: the bot may now answer money,
+  // meeting and personal questions in his name. What it must not do is invent
+  // facts about him - that stays a rule in the persona, and the output checks below
+  // still reject links, long numbers and anything that admits to being a bot.
 
   const messages = buildMessages(persona, { text, senderName, isSelf, recent, memory: ctx.memory });
 
