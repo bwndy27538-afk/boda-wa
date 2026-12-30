@@ -15,6 +15,7 @@ import { extractContent, phoneFromJid, jidDomain } from './text.js';
 import { parseControl } from './commands.js';
 import { generateReply, loadPersona } from './reply.js';
 import { ReplyEngine } from './providers.js';
+import { ChatMemory } from './memory.js';
 
 const MAX_AGE_SECONDS = Number(process.env.MAX_AGE_SECONDS || 150);
 const MIN_GAP_MS = Number(process.env.MIN_GAP_MS || 5000);
@@ -47,7 +48,7 @@ export class Bridge {
     this.stopped = false;
     this.sendTimer = null;
     this.chatState = new Map(); // chatId -> { chain, lastAt, hourStart, hourCount }
-    this.threads = new Map(); // chatId -> [{role, content}]
+    this.memory = new ChatMemory(path.join(dataDir, 'memory'), { maxTurns: 12, engine: this.engine });
   }
 
   isConnected() {
@@ -218,6 +219,7 @@ export class Bridge {
     const phoneJid = jidDomain(jid) === 'lid' && altJid ? altJid : participant;
     const senderNumber = phoneFromJid(phoneJid) || (jidDomain(jid) === 's.whatsapp.net' ? phoneFromJid(jid) : null);
 
+    this.memory.setName(jid, msg.pushName);
     const event = this.store.addEvent({
       kind: 'inbound',
       chat_id: jid,
@@ -267,20 +269,20 @@ export class Bridge {
       if (wait > 0) await delay(wait);
       state.lastAt = Date.now();
 
-      const recent = this.threads.get(jid) || [];
+      const memory = this.memory.promptBlock(jid);
+      await this.memory.addTurn(jid, 'user', content.text);
       const result = await generateReply(this.engine, this.persona, {
         text: content.text,
         senderName,
         isSelf,
-        recent,
+        recent: memory.turns,
+        memory,
         signature: this.cfg.signature,
       });
 
       const ok = await this.sendNow(jid, result.text, { quotedId, meta: { route: result.route, fallback: result.fallback, reason: result.reason } });
       if (ok) {
-        const thread = this.threads.get(jid) || [];
-        thread.push({ role: 'user', content: content.text }, { role: 'assistant', content: result.text });
-        this.threads.set(jid, thread.slice(-8));
+        await this.memory.addTurn(jid, 'assistant', result.text);
         if (result.fallback) {
           this.store.addEvent({ kind: 'alert', chat_id: jid, text: `رد تلقائي احتياطي (${result.reason || 'unknown'})`, event_ref: eventId });
         }

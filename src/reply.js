@@ -41,7 +41,7 @@ export function loadPersona(file = process.env.PERSONA_PATH || './persona.md') {
   }
 }
 
-export function buildMessages(persona, { text, senderName, isSelf = false, recent = [] }) {
+export function buildMessages(persona, { text, senderName, isSelf = false, recent = [], memory = null }) {
   const system = [
     persona,
     '',
@@ -49,10 +49,13 @@ export function buildMessages(persona, { text, senderName, isSelf = false, recen
     `الرسالة الجاية من: ${senderName || 'حد مش معروف'}${isSelf ? ' (بودا نفسه بيكلم نفسه)' : ''}.`,
     'رد برسالة واحدة بس، زي واتساب، من غير أي مقدمات ومن غير ما تقول انك بترد بدل منه.',
     'لو الرسالة مش واضحة، رد: "مش متأكد، هشوف وأرد عليك".',
+    memory?.context ? `\n${memory.context}` : '',
+    memory?.context ? 'كمّل على الكلام اللي فات مع الشخص ده، ومتكررش نفس الرد.' : '',
   ].join('\n');
 
   const messages = [{ role: 'system', content: system }];
-  for (const turn of recent.slice(-4)) {
+  const history = memory?.turns?.length ? memory.turns : recent;
+  for (const turn of history.slice(-8)) {
     messages.push({ role: turn.role, content: turn.content });
   }
   messages.push({ role: 'user', content: String(text || '').slice(0, 1000) });
@@ -94,7 +97,7 @@ export async function generateReply(engine, persona, ctx) {
     return { text: SAFE_ACK, route: 'rule', fallback: true, reason: flagged };
   }
 
-  const messages = buildMessages(persona, { text, senderName, isSelf, recent });
+  const messages = buildMessages(persona, { text, senderName, isSelf, recent, memory: ctx.memory });
   const { text: raw, route } = await engine.complete(messages, { maxTokens: 320, temperature: 0.8 });
 
   if (!raw) {
