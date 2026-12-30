@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ReplyEngine } from '../src/providers.js';
-import { sanitize, precheck, generateReply, SAFE_ACK, HOLDING_LINE, buildMessages } from '../src/reply.js';
+import { sanitize, precheck, generateReply, SAFE_ACK, SAFE_LINES, HOLDING_LINE, buildMessages } from '../src/reply.js';
 
 const ok = (text) => async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: text } }] }) });
 const bad = (status = 500) => async () => ({ ok: false, status, json: async () => ({}) });
@@ -79,10 +79,11 @@ test('a money question reaches the model and is answered', async () => {
   assert.equal(res.fallback, false);
 });
 
-test('a bad model answer is replaced by the acknowledgement', async () => {
+test('a bad model answer is replaced by a plain short line, never a deferral', async () => {
   const engine = { complete: async () => ({ text: 'روح على https://scam.example', route: 'x' }), status: () => [] };
   const res = await generateReply(engine, 'persona', { text: 'في حاجة جديدة؟', senderName: 'Ali' });
-  assert.equal(res.text, SAFE_ACK);
+  assert.ok(SAFE_LINES.includes(res.text));
+  assert.ok(!/هشوف|مش متأكد/.test(res.text));
   assert.equal(res.fallback, true);
   assert.equal(res.reason, 'link');
 });

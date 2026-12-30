@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 
-export const SAFE_ACK = 'هشوف الرسالة دي وأرد عليك بنفسي';
+export const SAFE_LINES = ['تمام يا صاحبي', 'ماشي', 'ايه يا عم', 'خلاص', 'هههه'];
+export const SAFE_ACK = SAFE_LINES[0];
 export const HOLDING_LINE = 'معلش مش متاح دلوقتي، هرد عليك بعد شوية';
 
 const PRECHECK = [
@@ -84,7 +85,11 @@ export function sanitize(output, { incoming = '', signature = '' } = {}) {
   if (/https?:\/\/|www\./i.test(text)) return { ok: false, reason: 'link', text: '' };
   if (/\d{9,}/.test(text)) return { ok: false, reason: 'long number', text: '' };
   if (FORBIDDEN_OUTPUT.test(text)) return { ok: false, reason: 'forbidden topic', text: '' };
-  if (ARABIC.test(incoming) && !ARABIC.test(text)) return { ok: false, reason: 'wrong language', text: '' };
+  // Only a clearly Arabic message answered in clearly Latin words is a language miss.
+  // A short "هه" or an emoji-only reply to an Arabic message is fine.
+  const arabicLetters = (String(incoming).match(/[\u0600-\u06FF]/g) || []).length;
+  const latinLetters = (text.match(/[A-Za-z]/g) || []).length;
+  if (arabicLetters >= 3 && !ARABIC.test(text) && latinLetters >= 8) return { ok: false, reason: 'wrong language', text: '' };
   if (/^(بوت|انا\s*بوت)/.test(text)) return { ok: false, reason: 'self identify', text: '' };
 
   const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -109,7 +114,7 @@ export async function generateReply(engine, persona, ctx) {
   const messages = buildMessages(persona, { text, senderName, isSelf, recent, memory: ctx.memory, facts: ctx.facts });
 
   let lastReason = null;
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
     const { text: raw, route } = await engine.complete(messages, { maxTokens: 320, temperature: 0.8 });
     if (!raw) {
       lastReason = 'all routes down';
@@ -122,11 +127,15 @@ export async function generateReply(engine, persona, ctx) {
     messages.push({ role: 'assistant', content: raw.slice(0, 300) });
     messages.push({
       role: 'user',
-      content: `الرد ده مرفوض (${clean.reason}). اكتب رد تاني قصير بالمصري من غير أرقام ولا لينكات ولا كلام عن إنك بوت، ومن غير ما تقول إنك بترد بدل حد.`,
+      content: attempt === 1
+        ? `الرد ده مرفوض (${clean.reason}). اكتب رد تاني قصير بالمصري من غير أرقام ولا لينكات ولا كلام عن إنك بوت، ومن غير ما تقول إنك بترد بدل حد.`
+        : `لسه مرفوض (${clean.reason}). اكتب رد قصير جدا بالمصري، كلمة أو كلمتين، زي ما بترد على واتساب.`,
     });
   }
   if (lastReason === 'all routes down') {
     return { text: HOLDING_LINE, route: null, fallback: true, reason: lastReason };
   }
-  return { text: SAFE_ACK, route: null, fallback: true, reason: lastReason || 'rejected' };
+  // Never answer a real message with a deferral: a plain short line reads human.
+  const line = SAFE_LINES[Math.floor(Math.random() * SAFE_LINES.length)];
+  return { text: line, route: null, fallback: true, reason: lastReason || 'rejected' };
 }
