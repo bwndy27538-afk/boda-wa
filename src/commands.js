@@ -1,7 +1,7 @@
 /**
  * Owner control phrases, matched only on messages the owner sends himself.
  *   "اسكت ي بودا"   -> stop replying in that chat only
- *   "اتكلم ي بودا"  -> resume in that chat only
+ *   "اشتغل ي بودا" / "اتكلم ي بودا" -> resume in that chat only
  * Spelling variants (يا/ي, بودا/بوده, ة/ه, alef forms, extra spaces) all match.
  */
 
@@ -23,7 +23,7 @@ export function normalizeArabic(input) {
 }
 
 const MUTE_WORDS = ['اسكت', 'اسكتي', 'اسكتو', 'اسكتوا', 'اخرس', 'اخرسي'];
-const UNMUTE_WORDS = ['اتكلم', 'اتكلمي', 'اتكلمو', 'اتكلموا', 'تكلم', 'تكلمي', 'ارجع اتكلم', 'كمل'];
+const UNMUTE_WORDS = ['اتكلم', 'اتكلمي', 'اتكلمو', 'اتكلموا', 'تكلم', 'تكلمي', 'ارجع اتكلم', 'كمل', 'اشتغل', 'اشتغلي', 'اشتغلو'];
 const NAME_WORDS = ['بودا', 'بوده', 'boda'];
 
 function tokens(norm) {

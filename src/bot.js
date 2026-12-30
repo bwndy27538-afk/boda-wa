@@ -238,11 +238,15 @@ export class Bridge {
     });
     console.log(`[bridge] in  ${event.id} ${senderNumber || jid} : ${String(content.text).slice(0, 60)}`);
 
-    await this.maybeAutoReply({ jid, content, senderName: msg.pushName, isSelf: self, isGroup, stale, quotedId: key.id, eventId: event.id });
+    const presenceJids = [jid];
+    for (const alt of [key.remoteJidAlt, key.participantAlt]) {
+      if (alt && !presenceJids.includes(alt)) presenceJids.push(alt);
+    }
+    await this.maybeAutoReply({ jid, content, senderName: msg.pushName, isSelf: self, isGroup, stale, quotedId: key.id, eventId: event.id, presenceJids });
   }
 
   /** Decide whether this message deserves an automatic answer, then answer it. */
-  async maybeAutoReply({ jid, content, senderName, isSelf, isGroup, stale, quotedId, eventId }) {
+  async maybeAutoReply({ jid, content, senderName, isSelf, isGroup, stale, quotedId, eventId, presenceJids }) {
     if (!this.cfg.autoReply) return;
     if (this.store.state.paused) return;
     if (stale) return;
@@ -271,7 +275,7 @@ export class Bridge {
 
       const memory = this.memory.promptBlock(jid);
       await this.memory.addTurn(jid, 'user', content.text);
-      const typing = this.startTyping(jid);
+      const typing = this.startTyping(presenceJids && presenceJids.length ? presenceJids : [jid]);
       let result;
       try {
         result = await generateReply(this.engine, this.persona, {
@@ -312,21 +316,34 @@ export class Bridge {
     const event = this.store.addEvent({ kind: 'control', event: control, chat_id: jid, text: rawText, muted: this.store.isMuted(jid) });
     console.log(`[bridge] ${control} -> ${jid}`);
 
-    const selfJid = [...this.selfJids][0];
-    if (selfJid && this.cfg.autoReply) {
-      const label = control === 'mute' ? 'سكت' : 'اتكلم';
-      this.sendNow(selfJid, `${label} في الشات ده: ${jid}`, { noSignature: true, meta: { source: 'control', event_ref: event.id } });
+    if (this.cfg.autoReply) {
+      const line = control === 'mute' ? 'سكتت ي روحي' : 'حاضر ي روحي';
+      this.sendNow(jid, line, { meta: { source: 'control', event_ref: event.id } });
     }
   }
 
   /** Show the typing bar while the reply is being produced. */
-  startTyping(jid) {
+  startTyping(jids) {
+    const self = this;
+    const targets = (Array.isArray(jids) ? jids : [jids]).filter(Boolean);
     const started = Date.now();
     let timer = null;
     const beat = () => {
-      Promise.resolve(this.sock?.sendPresenceUpdate?.('composing', jid)).catch(() => {});
+      for (const jid of targets) {
+        Promise.resolve(this.sock?.sendPresenceUpdate?.('composing', jid)).catch((e) => {
+          this.store.addEvent({ kind: 'alert', chat_id: jid, text: `presence failed: ${e?.message || e}` });
+        });
+      }
     };
     if (this.sock && !this.cfg.dryRun) {
+      for (const jid of targets) {
+        Promise.resolve(this.sock.presenceSubscribe?.(jid)).catch(() => {});
+      }
+      if (!this.presenceDiag) this.presenceDiag = new Set();
+      if (!this.presenceDiag.has(targets[0])) {
+        this.presenceDiag.add(targets[0]);
+        this.store.addEvent({ kind: 'control', event: 'presence_start', chat_id: targets[0], text: `composing -> ${targets.join(' , ')}` });
+      }
       beat();
       timer = setInterval(beat, 4000);
       if (timer.unref) timer.unref();
@@ -337,14 +354,17 @@ export class Bridge {
         const wait = Math.max(0, Math.min(minMs - elapsed, maxMs - elapsed));
         if (wait > 0) await delay(wait);
         if (timer) clearInterval(timer);
-        try {
-          await this.sock?.sendPresenceUpdate?.('paused', jid);
-        } catch {
-          /* presence is cosmetic */
+        for (const jid of targets) {
+          try {
+            await self.sock?.sendPresenceUpdate?.('paused', jid);
+          } catch {
+            /* presence is cosmetic */
+          }
         }
       },
     };
   }
+
 
   /** Send one message right now. Returns true when it went out. */
   async sendNow(jid, text, { quotedId = null, noSignature = false, meta = {} } = {}) {

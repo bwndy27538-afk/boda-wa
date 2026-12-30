@@ -180,7 +180,9 @@ test('a muted chat gets logged but not answered', async () => {
   await bridge.handleMessage(msg({ jid: FRIEND, text: 'اسكت ي بودا', fromMe: true }));
   await bridge.handleMessage(msg({ jid: FRIEND, text: 'هتيجي؟' }));
   const replies = store.listEvents(0, 50).filter((e) => e.kind === 'outbound' && e.chat_id === FRIEND);
-  assert.equal(replies.length, 0);
+  // the only thing that may go out in a muted chat is the mute confirmation itself
+  assert.ok(replies.every((e) => e.text.includes('سكتت ي روحي')), JSON.stringify(replies.map((r) => r.text)));
+  assert.ok(!replies.some((e) => e.text.includes('هتيجي')));
   const inbound = store.listEvents(0, 50).filter((e) => e.kind === 'inbound').pop();
   assert.equal(inbound.muted, true);
 });
@@ -198,8 +200,35 @@ test('unmute lets the chat be answered again', async () => {
   await bridge.handleMessage(msg({ jid: FRIEND, text: 'اسكت ي بودا', fromMe: true }));
   await bridge.handleMessage(msg({ jid: FRIEND, text: 'اتكلم ي بودا', fromMe: true }));
   await bridge.handleMessage(msg({ jid: FRIEND, text: 'ازيك' }));
-  const reply = store.listEvents(0, 50).find((e) => e.kind === 'outbound' && e.chat_id === FRIEND);
-  assert.ok(reply);
+  const out = store.listEvents(0, 50).filter((e) => e.kind === 'outbound' && e.chat_id === FRIEND);
+  assert.ok(out.some((e) => e.text.includes('حاضر ي روحي')));
+  assert.ok(out.some((e) => e.text.startsWith('تمام يسطا')));
+});
+
+test('"اشتغل ي بودا" unmutes and answers with the exact confirmation line', async () => {
+  const { store, bridge } = makeBridge({ autoReply: true });
+  await bridge.handleMessage(msg({ jid: FRIEND, text: 'اسكت ي بودا', fromMe: true }));
+  await bridge.handleMessage(msg({ jid: FRIEND, text: 'اشتغل ي بودا', fromMe: true }));
+  const out = store.listEvents(0, 50).filter((e) => e.kind === 'outbound' && e.chat_id === FRIEND);
+  assert.equal(store.isMuted(FRIEND), false);
+  assert.ok(out.some((e) => e.text.split('\n')[0] === 'حاضر ي روحي'));
+  assert.ok(out.some((e) => e.text.split('\n')[0] === 'سكتت ي روحي'));
+});
+
+test('the typing indicator targets the chat and any alternate jid', async () => {
+  const { bridge } = makeBridge({ autoReply: false });
+  bridge.cfg.dryRun = false;
+  const seen = [];
+  bridge.sock = {
+    groupMetadata: async () => ({ subject: 'x' }),
+    presenceSubscribe: async (j) => { seen.push(`sub:${j}`); },
+    sendPresenceUpdate: async (s, j) => { seen.push(`${s}:${j}`); },
+  };
+  const typing = bridge.startTyping([FRIEND, '201111111111@lid']);
+  await typing.stop();
+  assert.ok(seen.includes(`composing:${FRIEND}`));
+  assert.ok(seen.includes('composing:201111111111@lid'));
+  assert.ok(seen.includes(`paused:${FRIEND}`));
 });
 
 test('his own self-chat messages get answered', async () => {
