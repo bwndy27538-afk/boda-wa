@@ -26,7 +26,7 @@ export class Bridge {
     const dataDir = config.dataDir || process.env.DATA_DIR || './data';
     this.cfg = {
       ownerNumber: String(config.ownerNumber || process.env.OWNER_NUMBER || '').replace(/\D/g, ''),
-      signature: config.signature ?? process.env.SIGNATURE ?? '— بودا',
+      signature: config.signature ?? process.env.SIGNATURE ?? '*𝐵𝑜𝑑𝑎*',
       allowGroups: String(config.allowGroups ?? process.env.ALLOW_GROUPS ?? 'false') === 'true',
       dryRun: String(config.dryRun ?? process.env.DRY_RUN ?? 'false') === 'true',
       autoReply: String(config.autoReply ?? process.env.AUTO_REPLY ?? 'true') === 'true',
@@ -316,7 +316,7 @@ export class Bridge {
     let body = String(text || '').trim();
     if (!body) return false;
     if (!noSignature && this.cfg.signature && !body.endsWith(this.cfg.signature)) {
-      body = `${body}\n${this.cfg.signature}`;
+      body = `${body}\n\n${this.cfg.signature}`;
     }
     if (isJidGroup(jid) && !this.cfg.allowGroups) {
       this.store.addEvent({ kind: 'outbound_failed', chat_id: jid, text: body, error: 'groups disabled' });
