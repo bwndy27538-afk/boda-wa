@@ -95,7 +95,7 @@ export async function generateReply(engine, persona, ctx) {
   }
 
   const messages = buildMessages(persona, { text, senderName, isSelf, recent });
-  const { text: raw, route } = await engine.complete(messages, { maxTokens: 120, temperature: 0.8 });
+  const { text: raw, route } = await engine.complete(messages, { maxTokens: 320, temperature: 0.8 });
 
   if (!raw) {
     return { text: HOLDING_LINE, route: null, fallback: true, reason: 'all routes down' };
