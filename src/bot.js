@@ -1,5 +1,4 @@
 import makeWASocket, {
-  useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
   isJidGroup,
@@ -16,6 +15,7 @@ import { parseControl } from './commands.js';
 import { generateReply, loadPersona } from './reply.js';
 import { ReplyEngine } from './providers.js';
 import { ChatMemory } from './memory.js';
+import { useSingleFileAuthState, migrateMultiFile } from './authstate.js';
 
 const MAX_AGE_SECONDS = Number(process.env.MAX_AGE_SECONDS || 150);
 const MIN_GAP_MS = Number(process.env.MIN_GAP_MS || 5000);
@@ -90,7 +90,10 @@ export class Bridge {
   }
 
   async connect() {
-    const { state, saveCreds } = await useMultiFileAuthState(this.cfg.authDir);
+    const authFile = path.join(this.cfg.dataDir, 'auth.json');
+    migrateMultiFile(this.cfg.authDir, authFile);
+    const { state, saveCreds } = await useSingleFileAuthState(authFile);
+    this.authFile = authFile;
     let version;
     try {
       ({ version } = await fetchLatestBaileysVersion());
@@ -124,6 +127,11 @@ export class Bridge {
         this.store.state.meta = { ...(this.store.state.meta || {}), phone: this.phone, connectedAt: new Date().toISOString() };
         this.store.saveState();
         this.store.addEvent({ kind: 'control', event: 'connected', text: `connected as ${this.phone}` });
+        try {
+          if (this.authFile && fs.existsSync(this.cfg.authDir)) fs.rmSync(this.cfg.authDir, { recursive: true, force: true });
+        } catch {
+          /* disk cleanup only */
+        }
         console.log(`[bridge] connected as ${this.phone}`);
       }
       if (connection === 'close') {
@@ -271,14 +279,20 @@ export class Bridge {
 
       const memory = this.memory.promptBlock(jid);
       await this.memory.addTurn(jid, 'user', content.text);
-      const result = await generateReply(this.engine, this.persona, {
-        text: content.text,
-        senderName,
-        isSelf,
-        recent: memory.turns,
-        memory,
-        signature: this.cfg.signature,
-      });
+      const typing = this.startTyping(jid);
+      let result;
+      try {
+        result = await generateReply(this.engine, this.persona, {
+          text: content.text,
+          senderName,
+          isSelf,
+          recent: memory.turns,
+          memory,
+          signature: this.cfg.signature,
+        });
+      } finally {
+        await typing.stop();
+      }
 
       const ok = await this.sendNow(jid, result.text, { quotedId, meta: { route: result.route, fallback: result.fallback, reason: result.reason } });
       if (ok) {
@@ -313,6 +327,33 @@ export class Bridge {
     }
   }
 
+  /** Show the typing bar while the reply is being produced. */
+  startTyping(jid) {
+    const started = Date.now();
+    let timer = null;
+    const beat = () => {
+      Promise.resolve(this.sock?.sendPresenceUpdate?.('composing', jid)).catch(() => {});
+    };
+    if (this.sock && !this.cfg.dryRun) {
+      beat();
+      timer = setInterval(beat, 4000);
+      if (timer.unref) timer.unref();
+    }
+    return {
+      async stop(minMs = 2000, maxMs = 25000) {
+        const elapsed = Date.now() - started;
+        const wait = Math.max(0, Math.min(minMs - elapsed, maxMs - elapsed));
+        if (wait > 0) await delay(wait);
+        if (timer) clearInterval(timer);
+        try {
+          await this.sock?.sendPresenceUpdate?.('paused', jid);
+        } catch {
+          /* presence is cosmetic */
+        }
+      },
+    };
+  }
+
   /** Send one message right now. Returns true when it went out. */
   async sendNow(jid, text, { quotedId = null, noSignature = false, meta = {} } = {}) {
     let body = String(text || '').trim();
@@ -331,12 +372,6 @@ export class Bridge {
     }
     try {
       const quoted = quotedId ? this.recent.get(quotedId) : undefined;
-      try {
-        await this.sock.sendPresenceUpdate('composing', jid);
-        await delay(600);
-      } catch {
-        /* presence is cosmetic */
-      }
       const sent = await this.sock.sendMessage(jid, { text: body }, quoted ? { quoted } : {});
       if (sent?.key?.id) this.sentIds.add(sent.key.id);
       this.store.addEvent({ kind: 'outbound', chat_id: jid, text: body, wa_id: sent?.key?.id || null, ...meta });
