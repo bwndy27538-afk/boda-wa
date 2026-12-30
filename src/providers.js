@@ -11,6 +11,7 @@
 
 const BENCH_MS = 5 * 60 * 1000;
 const TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS || 14000);
+const ATTEMPTS = Number(process.env.LLM_ATTEMPTS || 3);
 
 function builtinRoutes() {
   const routes = [
@@ -30,7 +31,10 @@ function builtinRoutes() {
 
   const env = process.env;
   if (env.GROQ_API_KEY) {
-    routes.push({ name: 'groq', url: 'https://api.groq.com/openai/v1/chat/completions', model: env.GROQ_MODEL || 'llama-3.3-70b-versatile', key: env.GROQ_API_KEY });
+    routes.push({ name: 'groq', url: 'https://api.groq.com/openai/v1/chat/completions', model: env.GROQ_MODEL || 'openai/gpt-oss-120b', key: env.GROQ_API_KEY });
+    // a second Groq model on the same key: a model that is busy or retired must not silence the bot
+    routes.push({ name: 'groq-backup', url: 'https://api.groq.com/openai/v1/chat/completions', model: env.GROQ_BACKUP_MODEL || 'openai/gpt-oss-20b', key: env.GROQ_API_KEY });
+    routes.push({ name: 'groq-qwen', url: 'https://api.groq.com/openai/v1/chat/completions', model: env.GROQ_THIRD_MODEL || 'qwen/qwen3.8-27b', key: env.GROQ_API_KEY });
   }
   if (env.CEREBRAS_API_KEY) {
     routes.push({ name: 'cerebras', url: 'https://api.cerebras.ai/v1/chat/completions', model: env.CEREBRAS_MODEL || 'llama3.1-8b', key: env.CEREBRAS_API_KEY });
@@ -71,8 +75,11 @@ export class ReplyEngine {
     return this.routes.map((r) => ({ name: r.name, model: r.model, ok: r.ok, failures: r.failures, benched: r.benchedUntil > Date.now() }));
   }
 
-  /** Ask every route in order; return the first usable answer. */
-  async complete(messages, { maxTokens = 120, temperature = 0.7 } = {}) {
+  /**
+   * Ask every route in order; each route gets a few attempts before the next
+   * one is tried, so a single blip never reaches the person as a holding line.
+   */
+  async complete(messages, { maxTokens = 120, temperature = 0.7, attempts = ATTEMPTS } = {}) {
     const now = Date.now();
     const order = [
       ...this.routes.filter((r) => r.benchedUntil <= now),
@@ -80,18 +87,24 @@ export class ReplyEngine {
     ];
 
     for (const route of order) {
-      try {
-        const text = await this.#call(route, messages, { maxTokens, temperature });
-        if (!text) throw new Error('empty completion');
-        route.failures = 0;
-        route.ok += 1;
-        this.lastGood = route.name;
-        return { text, route: route.name };
-      } catch (err) {
-        route.failures += 1;
-        if (route.failures >= 2) route.benchedUntil = Date.now() + BENCH_MS;
-        console.error(`[providers] ${route.name} failed: ${err?.message || err}`);
+      for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        try {
+          const text = await this.#call(route, messages, { maxTokens, temperature });
+          if (!text) throw new Error('empty completion');
+          route.failures = 0;
+          route.ok += 1;
+          this.lastGood = route.name;
+          return { text, route: route.name };
+        } catch (err) {
+          const message = err?.message || String(err);
+          console.error(`[providers] ${route.name} attempt ${attempt}/${attempts} failed: ${message}`);
+          const retryable = !/HTTP 4(00|01|03|04)/.test(message);
+          if (attempt === attempts || !retryable) break;
+          await new Promise((r) => setTimeout(r, 300 * attempt));
+        }
       }
+      route.failures += 1;
+      if (route.failures >= 2) route.benchedUntil = Date.now() + BENCH_MS;
     }
     return { text: null, route: null };
   }

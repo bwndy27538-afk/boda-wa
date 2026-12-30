@@ -6,18 +6,28 @@ import { sanitize, precheck, generateReply, SAFE_ACK, HOLDING_LINE, buildMessage
 const ok = (text) => async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: text } }] }) });
 const bad = (status = 500) => async () => ({ ok: false, status, json: async () => ({}) });
 
-test('fails over to the next route', async () => {
+test('retries the same route before moving on', async () => {
+  let calls = 0;
+  const engine = new ReplyEngine({
+    routes: [{ name: 'a', url: 'x', model: 'm1' }],
+    fetchImpl: async () => { calls += 1; return calls === 1 ? bad(503)() : ok('تمام يسطا')(); },
+  });
+  const res = await engine.complete([{ role: 'user', content: 'hi' }]);
+  assert.equal(res.text, 'تمام يسطا');
+  assert.equal(res.route, 'a');
+  assert.equal(calls, 2);
+});
+
+test('a route that never answers falls through to the next one', async () => {
   const calls = [];
-  const fetchImpl = async (url, opts) => {
-    calls.push(JSON.parse(opts.body).model);
-    if (calls.length === 1) return bad(429)();
-    return ok('تمام يسطا')();
-  };
-  const engine = new ReplyEngine({ routes: [{ name: 'a', url: 'x', model: 'm1' }, { name: 'b', url: 'x', model: 'm2' }], fetchImpl });
+  const engine = new ReplyEngine({
+    routes: [{ name: 'a', url: 'x', model: 'm1' }, { name: 'b', url: 'x', model: 'm2' }],
+    fetchImpl: async (url, opts) => { const m = JSON.parse(opts.body).model; calls.push(m); return m === 'm1' ? bad(503)() : ok('تمام يسطا')(); },
+  });
   const res = await engine.complete([{ role: 'user', content: 'hi' }]);
   assert.equal(res.text, 'تمام يسطا');
   assert.equal(res.route, 'b');
-  assert.deepEqual(calls, ['m1', 'm2']);
+  assert.ok(calls.filter((c) => c === 'm1').length >= 2, 'first route was retried');
 });
 
 test('a route that keeps failing is benched', async () => {
