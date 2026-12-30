@@ -223,7 +223,7 @@ export class Bridge {
       chat_id: jid,
       chat_name: await this.#chatName(jid),
       sender_number: senderNumber,
-      sender_name: msg.pushName || null,
+      sender_name: (String(msg.pushName || '').replace(/\s+/g, ' ').trim().slice(0, 60)) || null,
       text: content.text,
       type: content.kind,
       is_group: isGroup,
