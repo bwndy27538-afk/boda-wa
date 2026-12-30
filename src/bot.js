@@ -1,0 +1,393 @@
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  isJidGroup,
+  isJidBroadcast,
+  isJidNewsletter,
+  jidNormalizedUser,
+  delay,
+} from '@whiskeysockets/baileys';
+import pino from 'pino';
+import path from 'node:path';
+import fs from 'node:fs';
+import { extractContent, phoneFromJid, jidDomain } from './text.js';
+import { parseControl } from './commands.js';
+import { generateReply, loadPersona } from './reply.js';
+import { ReplyEngine } from './providers.js';
+
+const MAX_AGE_SECONDS = Number(process.env.MAX_AGE_SECONDS || 150);
+const MIN_GAP_MS = Number(process.env.MIN_GAP_MS || 5000);
+const MAX_PER_HOUR = Number(process.env.MAX_PER_HOUR || 40);
+
+export class Bridge {
+  constructor(store, config = {}) {
+    this.store = store;
+    const dataDir = config.dataDir || process.env.DATA_DIR || './data';
+    this.cfg = {
+      ownerNumber: String(config.ownerNumber || process.env.OWNER_NUMBER || '').replace(/\D/g, ''),
+      signature: config.signature ?? process.env.SIGNATURE ?? '— بودا',
+      allowGroups: String(config.allowGroups ?? process.env.ALLOW_GROUPS ?? 'false') === 'true',
+      dryRun: String(config.dryRun ?? process.env.DRY_RUN ?? 'false') === 'true',
+      autoReply: String(config.autoReply ?? process.env.AUTO_REPLY ?? 'true') === 'true',
+      dataDir,
+      authDir: config.authDir || path.join(dataDir, 'auth'),
+    };
+    this.engine = config.engine || new ReplyEngine();
+    this.persona = config.persona || loadPersona();
+    this.sock = null;
+    this.connected = false;
+    this.phone = null;
+    this.selfJids = new Set();
+    this.seen = new Set();
+    this.sentIds = new Set();
+    this.recent = new Map();
+    this.groupNames = new Map();
+    this.pairAttempts = 0;
+    this.stopped = false;
+    this.sendTimer = null;
+    this.chatState = new Map(); // chatId -> { chain, lastAt, hourStart, hourCount }
+    this.threads = new Map(); // chatId -> [{role, content}]
+  }
+
+  isConnected() {
+    return this.connected;
+  }
+
+  getPhone() {
+    return this.phone;
+  }
+
+  engineStatus() {
+    return this.engine?.status?.() || [];
+  }
+
+  #remember(id) {
+    if (!id) return;
+    this.seen.add(id);
+    if (this.seen.size > 2000) {
+      [...this.seen].slice(0, 1000).forEach((d) => this.seen.delete(d));
+    }
+  }
+
+  async #chatName(jid) {
+    if (isJidGroup(jid)) {
+      if (this.groupNames.has(jid)) return this.groupNames.get(jid);
+      try {
+        const meta = await this.sock.groupMetadata(jid);
+        this.groupNames.set(jid, meta?.subject || null);
+        return meta?.subject || null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  #isSelfChat(jid) {
+    return this.selfJids.has(jidNormalizedUser(jid));
+  }
+
+  async connect() {
+    const { state, saveCreds } = await useMultiFileAuthState(this.cfg.authDir);
+    let version;
+    try {
+      ({ version } = await fetchLatestBaileysVersion());
+    } catch {
+      version = undefined;
+    }
+
+    const sock = makeWASocket({
+      version,
+      auth: state,
+      logger: pino({ level: process.env.LOG_LEVEL || 'silent' }),
+      printQRInTerminal: false,
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+      browser: ['Boda Bridge', 'Chrome', '1.0.0'],
+      generateHighQualityLinkPreview: false,
+      getMessage: async () => undefined,
+    });
+    this.sock = sock;
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect } = update;
+      if (connection === 'open') {
+        this.connected = true;
+        this.phone = phoneFromJid(jidNormalizedUser(sock.user?.id));
+        this.selfJids = new Set([jidNormalizedUser(sock.user?.id)].filter(Boolean));
+        if (sock.user?.lid) this.selfJids.add(jidNormalizedUser(sock.user.lid));
+        this.store.setPairing(null, this.phone);
+        this.store.state.meta = { ...(this.store.state.meta || {}), phone: this.phone, connectedAt: new Date().toISOString() };
+        this.store.saveState();
+        this.store.addEvent({ kind: 'control', event: 'connected', text: `connected as ${this.phone}` });
+        console.log(`[bridge] connected as ${this.phone}`);
+      }
+      if (connection === 'close') {
+        this.connected = false;
+        const code = lastDisconnect?.error?.output?.statusCode;
+        const loggedOut = code === DisconnectReason.loggedOut;
+        console.log(`[bridge] connection closed (${code || 'unknown'})`);
+        this.store.addEvent({ kind: 'control', event: loggedOut ? 'logged_out' : 'disconnected', text: `code ${code || 'unknown'}` });
+        if (loggedOut) {
+          console.log('[bridge] logged out - delete data/auth and pair again');
+          return;
+        }
+        if (!this.stopped) {
+          await delay(3000);
+          this.connect().catch((e) => console.error('[bridge] reconnect failed', e?.message || e));
+        }
+      }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify') return;
+      for (const msg of messages) {
+        try {
+          await this.handleMessage(msg);
+        } catch (e) {
+          console.error('[bridge] handle error', e?.message || e);
+        }
+      }
+    });
+
+    if (!state.creds.registered) {
+      await this.requestPairing();
+    }
+
+    return sock;
+  }
+
+  async requestPairing() {
+    if (!this.cfg.ownerNumber) {
+      console.log('[bridge] no OWNER_NUMBER set - cannot request a pairing code');
+      return;
+    }
+    if (this.pairAttempts >= 5) {
+      console.log('[bridge] pairing attempts exhausted; restart to try again');
+      return;
+    }
+    this.pairAttempts += 1;
+    try {
+      await delay(2000);
+      const code = await this.sock.requestPairingCode(this.cfg.ownerNumber);
+      this.store.setPairing(code, this.cfg.ownerNumber);
+      this.store.addEvent({ kind: 'control', event: 'pairing_code', text: String(code) });
+      console.log(`[bridge] PAIRING CODE: ${code}`);
+    } catch (e) {
+      console.log(`[bridge] pairing code failed: ${e?.message || e}`);
+    }
+  }
+
+  async handleMessage(msg) {
+    const key = msg.key || {};
+    if (!key.remoteJid || !key.id) return;
+    if (this.seen.has(key.id) || this.sentIds.has(key.id)) return;
+    this.#remember(key.id);
+
+    const jid = key.remoteJid;
+    if (isJidBroadcast(jid) || isJidNewsletter(jid) || jid === 'status@broadcast') return;
+
+    const content = extractContent(msg.message);
+    if (!content) return;
+
+    const fromMe = Boolean(key.fromMe);
+    const isGroup = isJidGroup(jid);
+    const self = this.#isSelfChat(jid);
+    const tsSeconds = Number(msg.messageTimestamp || 0);
+    const ageSeconds = tsSeconds ? Math.floor(Date.now() / 1000) - tsSeconds : 0;
+    const stale = ageSeconds > MAX_AGE_SECONDS;
+
+    this.recent.set(key.id, msg);
+    if (this.recent.size > 300) this.recent.delete(this.recent.keys().next().value);
+
+    // Owner control phrases, from his own messages, in any chat.
+    if (fromMe) {
+      const control = parseControl(content.text);
+      if (control) {
+        this.applyControl(control, jid, content.text);
+        return;
+      }
+    }
+    if (fromMe && !self) return; // his own outgoing message to someone else
+
+    const participant = key.participant || (isGroup ? null : jid);
+    const altJid = key.participantAlt || key.remoteJidAlt || null;
+    const phoneJid = jidDomain(jid) === 'lid' && altJid ? altJid : participant;
+    const senderNumber = phoneFromJid(phoneJid) || (jidDomain(jid) === 's.whatsapp.net' ? phoneFromJid(jid) : null);
+
+    const event = this.store.addEvent({
+      kind: 'inbound',
+      chat_id: jid,
+      chat_name: await this.#chatName(jid),
+      sender_number: senderNumber,
+      sender_name: msg.pushName || null,
+      text: content.text,
+      type: content.kind,
+      is_group: isGroup,
+      from_owner: fromMe && self,
+      muted: this.store.isMuted(jid),
+      stale,
+      external_id: key.id,
+      ts_source: tsSeconds ? new Date(tsSeconds * 1000).toISOString() : null,
+      lid: jidDomain(jid) === 'lid' ? jid : null,
+    });
+    console.log(`[bridge] in  ${event.id} ${senderNumber || jid} : ${String(content.text).slice(0, 60)}`);
+
+    await this.maybeAutoReply({ jid, content, senderName: msg.pushName, isSelf: self, isGroup, stale, quotedId: key.id, eventId: event.id });
+  }
+
+  /** Decide whether this message deserves an automatic answer, then answer it. */
+  async maybeAutoReply({ jid, content, senderName, isSelf, isGroup, stale, quotedId, eventId }) {
+    if (!this.cfg.autoReply) return;
+    if (this.store.state.paused) return;
+    if (stale) return;
+    if (isGroup && !this.cfg.allowGroups) return;
+    if (this.store.isMuted(jid)) return;
+    if (!content.text || content.text.trim().length === 0) return;
+    if (!['text', 'button', 'image', 'video', 'document'].includes(content.kind)) return;
+
+    const state = this.#chatState(jid);
+    const now = Date.now();
+    if (now - state.hourStart > 3600_000) {
+      state.hourStart = now;
+      state.hourCount = 0;
+    }
+    if (state.hourCount >= MAX_PER_HOUR) {
+      this.store.addEvent({ kind: 'alert', chat_id: jid, text: `تجاوز حد الردود في الساعة (${MAX_PER_HOUR}) - مش هرد`, event_ref: eventId });
+      return;
+    }
+    state.hourCount += 1;
+
+    // Serialise replies per chat and keep a human-looking gap.
+    state.chain = (state.chain || Promise.resolve()).then(async () => {
+      const wait = Math.max(0, state.lastAt + MIN_GAP_MS - Date.now());
+      if (wait > 0) await delay(wait);
+      state.lastAt = Date.now();
+
+      const recent = this.threads.get(jid) || [];
+      const result = await generateReply(this.engine, this.persona, {
+        text: content.text,
+        senderName,
+        isSelf,
+        recent,
+        signature: this.cfg.signature,
+      });
+
+      const ok = await this.sendNow(jid, result.text, { quotedId, meta: { route: result.route, fallback: result.fallback, reason: result.reason } });
+      if (ok) {
+        const thread = this.threads.get(jid) || [];
+        thread.push({ role: 'user', content: content.text }, { role: 'assistant', content: result.text });
+        this.threads.set(jid, thread.slice(-8));
+        if (result.fallback) {
+          this.store.addEvent({ kind: 'alert', chat_id: jid, text: `رد تلقائي احتياطي (${result.reason || 'unknown'})`, event_ref: eventId });
+        }
+      }
+    }).catch((e) => console.error('[bridge] auto reply failed', e?.message || e));
+
+    return state.chain;
+  }
+
+  #chatState(jid) {
+    if (!this.chatState.has(jid)) {
+      this.chatState.set(jid, { chain: Promise.resolve(), lastAt: 0, hourStart: Date.now(), hourCount: 0 });
+    }
+    return this.chatState.get(jid);
+  }
+
+  applyControl(control, jid, rawText) {
+    if (control === 'mute') this.store.mute(jid);
+    else this.store.unmute(jid);
+
+    const event = this.store.addEvent({ kind: 'control', event: control, chat_id: jid, text: rawText, muted: this.store.isMuted(jid) });
+    console.log(`[bridge] ${control} -> ${jid}`);
+
+    const selfJid = [...this.selfJids][0];
+    if (selfJid && this.cfg.autoReply) {
+      const label = control === 'mute' ? 'سكت' : 'اتكلم';
+      this.sendNow(selfJid, `${label} في الشات ده: ${jid}`, { noSignature: true, meta: { source: 'control', event_ref: event.id } });
+    }
+  }
+
+  /** Send one message right now. Returns true when it went out. */
+  async sendNow(jid, text, { quotedId = null, noSignature = false, meta = {} } = {}) {
+    let body = String(text || '').trim();
+    if (!body) return false;
+    if (!noSignature && this.cfg.signature && !body.endsWith(this.cfg.signature)) {
+      body = `${body}\n${this.cfg.signature}`;
+    }
+    if (isJidGroup(jid) && !this.cfg.allowGroups) {
+      this.store.addEvent({ kind: 'outbound_failed', chat_id: jid, text: body, error: 'groups disabled' });
+      return false;
+    }
+    if (this.cfg.dryRun || !this.sock) {
+      this.store.addEvent({ kind: 'outbound', chat_id: jid, text: body, dry_run: true, ...meta });
+      console.log(`[bridge] DRY RUN -> ${jid}: ${body}`);
+      return true;
+    }
+    try {
+      const quoted = quotedId ? this.recent.get(quotedId) : undefined;
+      try {
+        await this.sock.sendPresenceUpdate('composing', jid);
+        await delay(600);
+      } catch {
+        /* presence is cosmetic */
+      }
+      const sent = await this.sock.sendMessage(jid, { text: body }, quoted ? { quoted } : {});
+      if (sent?.key?.id) this.sentIds.add(sent.key.id);
+      this.store.addEvent({ kind: 'outbound', chat_id: jid, text: body, wa_id: sent?.key?.id || null, ...meta });
+      console.log(`[bridge] out -> ${jid}`);
+      return true;
+    } catch (e) {
+      this.store.addEvent({ kind: 'outbound_failed', chat_id: jid, text: body, error: String(e?.message || e), ...meta });
+      console.error(`[bridge] send failed: ${e?.message || e}`);
+      return false;
+    }
+  }
+
+  /** Drain replies queued through the API (manual replies from the owner's agent). */
+  async flush() {
+    if (!this.connected || this.store.state.paused) return;
+    for (;;) {
+      const job = this.store.nextQueued();
+      if (!job) return;
+      if (this.store.isMuted(job.chat_id) && job.source !== 'control') {
+        this.store.updateOutbox(job.id, { status: 'failed', error: 'chat muted by owner' });
+        continue;
+      }
+      const ok = await this.sendNow(job.chat_id, job.text, {
+        quotedId: job.quoted_id,
+        noSignature: job.no_signature,
+        meta: { job_id: job.id, source: job.source || 'api' },
+      });
+      this.store.updateOutbox(job.id, ok ? { status: 'sent', sent_at: new Date().toISOString() } : { status: 'failed', error: 'send failed' });
+    }
+  }
+
+  startSender(intervalMs = Number(process.env.FLUSH_MS || 2500)) {
+    if (this.sendTimer) clearInterval(this.sendTimer);
+    this.sendTimer = setInterval(() => {
+      this.flush().catch((e) => console.error('[bridge] flush error', e?.message || e));
+    }, intervalMs);
+  }
+
+  async stop() {
+    this.stopped = true;
+    if (this.sendTimer) clearInterval(this.sendTimer);
+    try {
+      await this.sock?.end?.(undefined);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function authDirExists(dir) {
+  try {
+    return fs.existsSync(path.join(dir, 'creds.json'));
+  } catch {
+    return false;
+  }
+}

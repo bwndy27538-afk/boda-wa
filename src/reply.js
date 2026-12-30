@@ -1,0 +1,109 @@
+import fs from 'node:fs';
+
+export const SAFE_ACK = 'هشوف الرسالة دي وأرد عليك بنفسي';
+export const HOLDING_LINE = 'معلش مش متاح دلوقتي، هرد عليك بعد شوية';
+
+const PRECHECK = [
+  {
+    tag: 'money',
+    re: /(فلوس|جنيه|جنية|بكام|كام\s*جنيه|سعر|تمن|دفع|دفعت|فودافون\s*كاش|انستا\s*باى|انستاباي|تحويل|حساب\s*بنك|فيزا|كريدت|مبلغ|قسط|عربون|مصاريف|مليم)/,
+  },
+  {
+    tag: 'meeting',
+    re: /(نتقابل|نتقابل\s*امتى|ميعاد|معاد|موعد|اقابلك|هتيجي\s*امتى|امتى\s*هتيجي|فين\s*نتقابل|مقابلة|نلتقي)/,
+  },
+  {
+    tag: 'promise',
+    re: /(اوعدك|هوعدك|هجيبلك|هجيب\s*لك|اتفقنا|مضمون|هعملك|هخلصه\s*لك)/,
+  },
+  {
+    tag: 'private',
+    re: /(عنوان|ساكن\s*فين|ساكن\s*فين|رقمك|باسورد|بين\s*كود|pin|حسابك|بيتك\s*فين|فين\s*انت|لوكيشن|مكانك|الرقم\s*السري|كود\s*التحقق)/i,
+  },
+];
+
+const FORBIDDEN_OUTPUT = /(فلوس|جنيه|سعر|ميعاد|اوعدك|هوعدك|باسورد|http|www\.|t\.me|بوت|مساعد\s*شخصي|ذكاء\s*اصطناعي|chatgpt)/i;
+
+export function precheck(text) {
+  const t = String(text || '');
+  for (const rule of PRECHECK) {
+    if (rule.re.test(t)) return rule.tag;
+  }
+  return null;
+}
+
+export function loadPersona(file = process.env.PERSONA_PATH || './persona.md') {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    console.error(`[reply] persona file missing at ${file}: ${e.message}`);
+    return 'انت بترد على واتساب بودا بدل منه. ردود قصيرة بالمصري، من غير وعود ولا فلوس ولا بيانات شخصية.';
+  }
+}
+
+export function buildMessages(persona, { text, senderName, isSelf = false, recent = [] }) {
+  const system = [
+    persona,
+    '',
+    '---',
+    `الرسالة الجاية من: ${senderName || 'حد مش معروف'}${isSelf ? ' (بودا نفسه بيكلم نفسه)' : ''}.`,
+    'رد برسالة واحدة بس، زي واتساب، من غير أي مقدمات ومن غير ما تقول انك بترد بدل منه.',
+    'لو الرسالة مش واضحة، رد: "مش متأكد، هشوف وأرد عليك".',
+  ].join('\n');
+
+  const messages = [{ role: 'system', content: system }];
+  for (const turn of recent.slice(-4)) {
+    messages.push({ role: turn.role, content: turn.content });
+  }
+  messages.push({ role: 'user', content: String(text || '').slice(0, 1000) });
+  return messages;
+}
+
+const ARABIC = /[\u0600-\u06FF]/;
+
+/** Reject anything that would put words in his mouth he must not say. */
+export function sanitize(output, { incoming = '', signature = '' } = {}) {
+  let text = String(output || '').trim();
+  text = text.replace(/^["'«»\s]+|["'«»\s]+$/g, '');
+  text = text.replace(/\s*\n\s*/g, '\n').trim();
+
+  if (!text) return { ok: false, reason: 'empty', text: '' };
+  if (text.length > 240) return { ok: false, reason: 'too long', text: '' };
+  if (/https?:\/\/|www\./i.test(text)) return { ok: false, reason: 'link', text: '' };
+  if (/\d{5,}/.test(text)) return { ok: false, reason: 'long number', text: '' };
+  if (FORBIDDEN_OUTPUT.test(text)) return { ok: false, reason: 'forbidden topic', text: '' };
+  if (ARABIC.test(incoming) && !ARABIC.test(text)) return { ok: false, reason: 'wrong language', text: '' };
+  if (/^(بوت|انا\s*بوت)/.test(text)) return { ok: false, reason: 'self identify', text: '' };
+
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  text = lines.slice(0, 2).join('\n');
+  if (signature && text.includes(signature)) text = text.replace(signature, '').trim();
+
+  return { ok: true, reason: null, text };
+}
+
+/**
+ * Produce the reply that will be sent in his name.
+ * Never throws: on total failure it returns the holding line and flags it.
+ */
+export async function generateReply(engine, persona, ctx) {
+  const { text, senderName, isSelf, recent, signature } = ctx;
+
+  const flagged = precheck(text);
+  if (flagged) {
+    return { text: SAFE_ACK, route: 'rule', fallback: true, reason: flagged };
+  }
+
+  const messages = buildMessages(persona, { text, senderName, isSelf, recent });
+  const { text: raw, route } = await engine.complete(messages, { maxTokens: 120, temperature: 0.8 });
+
+  if (!raw) {
+    return { text: HOLDING_LINE, route: null, fallback: true, reason: 'all routes down' };
+  }
+
+  const clean = sanitize(raw, { incoming: text, signature });
+  if (!clean.ok) {
+    return { text: SAFE_ACK, route, fallback: true, reason: clean.reason };
+  }
+  return { text: clean.text, route, fallback: false, reason: null };
+}

@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: boda-wa-bridge
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: OWNER_NUMBER
+        sync: false
+      - key: API_KEY
+        sync: false
+      - key: AUTO_REPLY
+        value: "true"
+      - key: ALLOW_GROUPS
+        value: "false"
+      - key: DATA_DIR
+        value: ./data
