@@ -32,6 +32,14 @@ export function precheck(text) {
   return null;
 }
 
+export function loadFacts(file = process.env.FACTS_PATH || './facts.md') {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
 export function loadPersona(file = process.env.PERSONA_PATH || './persona.md') {
   try {
     return fs.readFileSync(file, 'utf8');
@@ -41,14 +49,15 @@ export function loadPersona(file = process.env.PERSONA_PATH || './persona.md') {
   }
 }
 
-export function buildMessages(persona, { text, senderName, isSelf = false, recent = [], memory = null }) {
+export function buildMessages(persona, { text, senderName, isSelf = false, recent = [], memory = null, facts = '' }) {
   const system = [
     persona,
     '',
     '---',
     `الرسالة الجاية من: ${senderName || 'حد مش معروف'}${isSelf ? ' (بودا نفسه بيكلم نفسه)' : ''}.`,
     'رد برسالة واحدة بس، زي واتساب، من غير أي مقدمات ومن غير ما تقول انك بترد بدل منه.',
-    'رد على أي سؤال يسأله، مهما كان موضوعه، من غير ما ترفض. اللي ممنوع تعمله إنك تختلق معلومة عن حياة بودا (عنوانه، رقمه، شغله، حساباته) - لو مش عارف قول: "مش متأكد، هشوف وأرد عليك".',
+    'رد على أي سؤال يسأله، مهما كان موضوعه، من غير ما ترفض. لو السؤال عن بودا نفسه (اسمه، سنه، شغله، بلده) جاوب من حقائقه اللي فوق على طول، طبيعي وبالمصري. لو الحاجة مش موجودة في الحقائق، رد رد بشري قصير من غير ما تقول "هشوف وأرد عليك" ولا "مش متأكد".',
+    facts ? `\n--- حقائق عن بودا تجاوب منها لو حد سأله عنه ---\n${facts}` : '',
     memory?.context ? `\n${memory.context}` : '',
     memory?.context ? 'كمّل على الكلام اللي فات مع الشخص ده، ومتكررش نفس الرد.' : '',
   ].join('\n');
@@ -97,7 +106,7 @@ export async function generateReply(engine, persona, ctx) {
   // facts about him - that stays a rule in the persona, and the output checks below
   // still reject links, long numbers and anything that admits to being a bot.
 
-  const messages = buildMessages(persona, { text, senderName, isSelf, recent, memory: ctx.memory });
+  const messages = buildMessages(persona, { text, senderName, isSelf, recent, memory: ctx.memory, facts: ctx.facts });
 
   let lastReason = null;
   for (let attempt = 1; attempt <= 2; attempt += 1) {

@@ -13,7 +13,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { extractContent, phoneFromJid, jidDomain } from './text.js';
 import { parseControl } from './commands.js';
-import { generateReply, loadPersona } from './reply.js';
+import { generateReply, loadPersona, loadFacts } from './reply.js';
 import { ReplyEngine } from './providers.js';
 import { ChatMemory } from './memory.js';
 
@@ -37,6 +37,7 @@ export class Bridge {
     };
     this.engine = config.engine || new ReplyEngine();
     this.persona = config.persona || loadPersona();
+    this.facts = config.facts ?? loadFacts();
     this.sock = null;
     this.connected = false;
     this.phone = null;
@@ -289,6 +290,7 @@ export class Bridge {
           isSelf,
           recent: memory.turns,
           memory,
+          facts: this.facts,
           signature: this.cfg.signature,
         });
       } finally {
