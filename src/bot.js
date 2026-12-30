@@ -31,6 +31,7 @@ export class Bridge {
       allowGroups: String(config.allowGroups ?? process.env.ALLOW_GROUPS ?? 'false') === 'true',
       dryRun: String(config.dryRun ?? process.env.DRY_RUN ?? 'false') === 'true',
       autoReply: String(config.autoReply ?? process.env.AUTO_REPLY ?? 'true') === 'true',
+      placeholder: String(config.placeholder ?? process.env.PLACEHOLDER ?? 'true') === 'true',
       dataDir,
       authDir: config.authDir || path.join(dataDir, 'auth'),
     };
@@ -278,6 +279,8 @@ export class Bridge {
 
       const memory = this.memory.promptBlock(jid);
       const typing = this.startTyping(presenceJids && presenceJids.length ? presenceJids : [jid]);
+      const progress = this.cfg.placeholder ? await this.startProgress(jid) : { key: null, stop: () => {} };
+      const placeholder = progress.key;
       let result;
       try {
         result = await generateReply(this.engine, this.persona, {
@@ -289,10 +292,23 @@ export class Bridge {
           signature: this.cfg.signature,
         });
       } finally {
+        progress.stop();
         await typing.stop();
       }
 
-      const ok = await this.sendNow(jid, result.text, { quotedId, meta: { route: result.route, fallback: result.fallback, reason: result.reason } });
+      let ok = false;
+      const body = this.formatBody(result.text);
+      if (placeholder && body) {
+        ok = await this.editPlaceholder(jid, placeholder, body);
+        if (ok) {
+          this.store.addEvent({ kind: 'outbound', chat_id: jid, text: body, edited: true, route: result.route, fallback: result.fallback, reason: result.reason });
+        } else {
+          await this.deleteMessage(jid, placeholder);
+        }
+      }
+      if (!ok) {
+        ok = await this.sendNow(jid, result.text, { quotedId, meta: { route: result.route, fallback: result.fallback, reason: result.reason } });
+      }
       if (ok) {
         await this.memory.addTurn(jid, 'assistant', result.text);
         if (result.fallback) {
@@ -367,6 +383,72 @@ export class Bridge {
     };
   }
 
+
+  formatBody(text, noSignature = false) {
+    let body = String(text || '').trim();
+    if (!body) return '';
+    if (!noSignature && this.cfg.signature && !body.endsWith(this.cfg.signature)) {
+      body = `${body}\n\n${this.cfg.signature}`;
+    }
+    return body;
+  }
+
+  /** A visible placeholder that will turn into the reply, so he can watch it. */
+  async sendPlaceholder(jid, text = '…') {
+    if (!this.sock || this.cfg.dryRun) return null;
+    try {
+      const sent = await this.sock.sendMessage(jid, { text });
+      if (sent?.key?.id) this.sentIds.add(sent.key.id);
+      this.store.addEvent({ kind: 'control', event: 'placeholder', chat_id: jid, text: sent?.key?.id || 'no id' });
+      return sent?.key || null;
+    } catch (e) {
+      this.store.addEvent({ kind: 'alert', chat_id: jid, text: `placeholder failed: ${e?.message || e}` });
+      return null;
+    }
+  }
+
+  /**
+   * The loading bubble: one real message whose bar fills, then turns into the
+   * answer. He sees it on his own screen, unlike the native typing indicator.
+   */
+  async startProgress(jid) {
+    const steps = ['▰▱▱▱▱', '▰▰▱▱▱', '▰▰▰▱▱', '▰▰▰▰▱', '▰▰▰▰▰'];
+    const key = await this.sendPlaceholder(jid, `بيكتب ${steps[0]}`);
+    if (!key) return { key: null, stop: () => {} };
+    let i = 0;
+    const timer = setInterval(() => {
+      i = Math.min(i + 1, steps.length - 1);
+      this.editPlaceholder(jid, key, `بيكتب ${steps[i]}`).catch(() => {});
+    }, 1200);
+    if (timer.unref) timer.unref();
+    return {
+      key,
+      stop: () => clearInterval(timer),
+    };
+  }
+
+  /** Rewrite the placeholder into the real answer. */
+  async editPlaceholder(jid, key, text) {
+    if (!this.sock || this.cfg.dryRun) return false;
+    try {
+      await this.sock.sendMessage(jid, { text, edit: key });
+      this.store.addEvent({ kind: 'control', event: 'placeholder_edited', chat_id: jid, text: String(text).slice(0, 40) });
+      return true;
+    } catch (e) {
+      this.store.addEvent({ kind: 'alert', chat_id: jid, text: `edit failed: ${e?.message || e}` });
+      return false;
+    }
+  }
+
+  async deleteMessage(jid, key) {
+    if (!this.sock || this.cfg.dryRun) return false;
+    try {
+      await this.sock.sendMessage(jid, { delete: key });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   /** Send one message right now. Returns true when it went out. */
   async sendNow(jid, text, { quotedId = null, noSignature = false, meta = {} } = {}) {

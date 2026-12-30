@@ -268,3 +268,33 @@ test('when every route is down a holding line goes out and an alert is logged', 
   assert.ok(out.text.includes('معلش مش متاح دلوقتي'));
   assert.ok(store.listEvents(0, 50).some((e) => e.kind === 'alert'));
 });
+
+test('the loading bubble fills, then turns into the reply', async () => {
+  const { bridge } = makeBridge({ autoReply: false });
+  bridge.cfg.dryRun = false;
+  const sent = [];
+  bridge.sock = {
+    groupMetadata: async () => ({ subject: 'x' }),
+    presenceSubscribe: async () => {},
+    sendPresenceUpdate: async () => {},
+    sendMessage: async (jid, payload) => {
+      sent.push(payload);
+      return { key: { id: 'MSG1', remoteJid: jid, fromMe: true } };
+    },
+  };
+  const progress = await bridge.startProgress(FRIEND);
+  assert.equal(sent[0].text, 'بيكتب ▰▱▱▱▱');
+  assert.equal(progress.key.id, 'MSG1');
+  await new Promise((r) => setTimeout(r, 1400));
+  progress.stop();
+  const bars = sent.filter((p) => p.text && p.text.startsWith('بيكتب'));
+  assert.ok(bars.length >= 2, `bar advanced ${bars.length}`);
+  assert.ok(bars.some((p) => p.text.includes('▰▰▱▱▱')), JSON.stringify(bars.map((b) => b.text)));
+  assert.ok(bars.every((p) => p.edit?.id === 'MSG1' || p.edit === undefined));
+
+  const ok = await bridge.editPlaceholder(FRIEND, progress.key, 'تمام يسطا\n\n*𝐵𝑜𝑑𝑎*');
+  assert.equal(ok, true);
+  const last = sent[sent.length - 1];
+  assert.equal(last.edit.id, 'MSG1');
+  assert.ok(last.text.endsWith('*𝐵𝑜𝑑𝑎*'));
+});
