@@ -132,6 +132,7 @@ export class Bridge {
         this.store.saveState();
         this.store.addEvent({ kind: 'control', event: 'connected', text: `connected as ${this.phone}` });
         console.log(`[bridge] connected as ${this.phone}`);
+        this.#startMaintenance();
       }
       if (connection === 'close') {
         this.connected = false;
@@ -312,6 +313,50 @@ export class Bridge {
       fileName,
       ptt: false,
     });
+  }
+
+  /**
+   * Housekeeping that keeps the bot answering.
+   * Baileys writes a file per key; left alone the auth folder reached 116k files
+   * and filled the host disk, which is what stopped the bot dead this afternoon.
+   * The model connection is warmed on the same timer so the first reply after a
+   * quiet spell is not a cold start (3s cold vs 0.4s warm, measured on the host).
+   */
+  #startMaintenance() {
+    if (this.maintenance) return;
+    const prune = () => {
+      try {
+        const dir = this.cfg.authDir;
+        if (!fs.existsSync(dir)) return 0;
+        let removed = 0;
+        for (const name of fs.readdirSync(dir)) {
+          if (name.startsWith('message-secret-') || name.startsWith('lid-mapping-')) {
+            try {
+              fs.unlinkSync(path.join(dir, name));
+              removed += 1;
+            } catch {
+              // file already gone
+            }
+          }
+        }
+        if (removed) {
+          this.store.addEvent({ kind: 'control', event: 'pruned', text: `${removed} session cache files` });
+          console.log(`[maint] pruned ${removed} session cache files`);
+        }
+        return removed;
+      } catch (e) {
+        console.log(`[maint] prune failed: ${e?.message || e}`);
+        return 0;
+      }
+    };
+    prune();
+    const pruneTimer = setInterval(prune, 20 * 60 * 1000);
+    const warmTimer = setInterval(() => {
+      if (this.engine && typeof this.engine.warm === 'function') this.engine.warm().catch(() => {});
+    }, 4 * 60 * 1000);
+    pruneTimer.unref?.();
+    warmTimer.unref?.();
+    this.maintenance = { prune, pruneTimer, warmTimer };
   }
 
   /** Copy an incoming DM into his own chat: who wrote, their number, what they said. */

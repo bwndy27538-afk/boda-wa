@@ -9,26 +9,51 @@
  * plus any provider key present in the environment.
  */
 
+import https from 'node:https';
+
 const BENCH_MS = 5 * 60 * 1000;
+// One keep-alive agent for every route: the TLS handshake is what makes the
+// first reply after a quiet spell slow (measured 3s cold, 0.4s warm on the host).
+const AGENT = new https.Agent({ keepAlive: true, keepAliveMsecs: 120000, maxSockets: 8 });
+
+function postJson(url, headers, payload, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const body = JSON.stringify(payload);
+    const req = https.request(
+      {
+        hostname: u.hostname,
+        path: `${u.pathname}${u.search}`,
+        method: 'POST',
+        headers: { ...headers, 'content-length': Buffer.byteLength(body) },
+        agent: AGENT,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => (data += chunk));
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) return reject(new Error(`HTTP ${res.statusCode}`));
+          try {
+            resolve(JSON.parse(data));
+          } catch {
+            reject(new Error('bad json'));
+          }
+        });
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
 const TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS || 14000);
 const ATTEMPTS = Number(process.env.LLM_ATTEMPTS || 3);
 
 function builtinRoutes() {
-  const routes = [
-    {
-      name: 'pollinations-openai',
-      url: 'https://text.pollinations.ai/openai',
-      model: 'openai',
-      key: null,
-    },
-    {
-      name: 'pollinations-mistral',
-      url: 'https://text.pollinations.ai/openai',
-      model: 'mistral',
-      key: null,
-    },
-  ];
-
+  // Keyed providers first: they answer, pollinations is only a last resort.
+  const routes = [];
   const env = process.env;
   if (env.GROQ_API_KEY) {
     routes.push({ name: 'groq', url: 'https://api.groq.com/openai/v1/chat/completions', model: env.GROQ_MODEL || 'openai/gpt-oss-120b', key: env.GROQ_API_KEY });
@@ -48,6 +73,8 @@ function builtinRoutes() {
   if (env.OPENAI_API_KEY) {
     routes.push({ name: 'openai', url: 'https://api.openai.com/v1/chat/completions', model: env.OPENAI_MODEL || 'gpt-4o-mini', key: env.OPENAI_API_KEY });
   }
+  routes.push({ name: 'pollinations-openai', url: 'https://text.pollinations.ai/openai', model: 'openai', key: null });
+  routes.push({ name: 'pollinations-mistral', url: 'https://text.pollinations.ai/openai', model: 'mistral', key: null });
   return routes;
 }
 
@@ -64,7 +91,7 @@ function configuredRoutes() {
 }
 
 export class ReplyEngine {
-  constructor({ routes, fetchImpl = globalThis.fetch, timeoutMs = TIMEOUT_MS } = {}) {
+  constructor({ routes, fetchImpl = null, timeoutMs = TIMEOUT_MS } = {}) {
     this.routes = (routes || configuredRoutes()).map((r) => ({ ...r, failures: 0, benchedUntil: 0, ok: 0 }));
     this.fetch = fetchImpl;
     this.timeoutMs = timeoutMs;
@@ -110,30 +137,60 @@ export class ReplyEngine {
   }
 
   async #call(route, messages, { maxTokens, temperature }) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const headers = { 'content-type': 'application/json' };
+    if (route.key) headers.authorization = `Bearer ${route.key}`;
+    if (this.fetch) {
+      // injected transport (tests, or a caller that wants its own fetch)
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      try {
+        const res = await this.fetch(route.url, {
+          method: 'POST',
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: route.model,
+            messages,
+            max_tokens: maxTokens,
+            temperature,
+            ...(route.extra || {}),
+          }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const body = await res.json();
+        const choice = body?.choices?.[0]?.message?.content;
+        if (typeof choice !== 'string') throw new Error('no content in response');
+        return choice.trim();
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const data = await postJson(
+      route.url,
+      headers,
+      {
+        model: route.model,
+        messages,
+        max_tokens: maxTokens,
+        temperature,
+        ...(route.extra || {}),
+      },
+      this.timeoutMs,
+    );
+    const choice = data?.choices?.[0]?.message?.content;
+    if (typeof choice !== 'string') throw new Error('no content in response');
+    return choice.trim();
+  }
+
+  /** Keep the connection to the model warm so the first reply is not a cold start. */
+  async warm() {
+    const route = this.routes.find((r) => r.benchedUntil <= Date.now());
+    if (!route) return false;
     try {
-      const headers = { 'content-type': 'application/json' };
-      if (route.key) headers.authorization = `Bearer ${route.key}`;
-      const res = await this.fetch(route.url, {
-        method: 'POST',
-        headers,
-        signal: controller.signal,
-        body: JSON.stringify({
-          model: route.model,
-          messages,
-          max_tokens: maxTokens,
-          temperature,
-          ...(route.extra || {}),
-        }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      const choice = data?.choices?.[0]?.message?.content;
-      if (typeof choice !== 'string') throw new Error('no content in response');
-      return choice.trim();
-    } finally {
-      clearTimeout(timer);
+      await this.#call(route, [{ role: 'user', content: 'ping' }], { maxTokens: 1, temperature: 0 });
+      return true;
+    } catch {
+      return false;
     }
   }
 }
