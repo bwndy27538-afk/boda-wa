@@ -264,7 +264,7 @@ export class Bridge {
   async forwardToOwner({ senderName, senderNumber, text }) {
     if (!this.cfg.ownerNumber || !this.sock) return null;
     const target = `${this.cfg.ownerNumber}@s.whatsapp.net`;
-    const who = `${String(senderName || 'حد').replace(/\s+/g, ' ').trim().slice(0, 60)}${senderNumber ? ` (+${senderNumber})` : ''}`;
+    const who = `${String(senderName || 'حد').replace(/\s+/g, ' ').trim().slice(0, 60)}${senderNumber ? ` (+${String(senderNumber).replace(/^\+/, '')})` : ''}`;
     const body = `${FORWARD_PREFIX} ${who}\n${String(text || '').slice(0, 800)}`;
     const sent = await this.sock.sendMessage(target, { text: body });
     if (sent?.key?.id) this.sentIds.add(sent.key.id);
