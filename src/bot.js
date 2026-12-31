@@ -20,6 +20,9 @@ import { ChatMemory } from './memory.js';
 const MAX_AGE_SECONDS = Number(process.env.MAX_AGE_SECONDS || 150);
 const MIN_GAP_MS = Number(process.env.MIN_GAP_MS || 5000);
 const MAX_PER_HOUR = Number(process.env.MAX_PER_HOUR || 40);
+// Every DM is copied into his own chat so he sees who wrote and what they said.
+// The prefix marks our own copy so the bridge never answers it as if he wrote it.
+const FORWARD_PREFIX = '\u{1F4E9} رسالة ليك من';
 
 export class Bridge {
   constructor(store, config = {}) {
@@ -32,6 +35,7 @@ export class Bridge {
       dryRun: String(config.dryRun ?? process.env.DRY_RUN ?? 'false') === 'true',
       autoReply: String(config.autoReply ?? process.env.AUTO_REPLY ?? 'true') === 'true',
       placeholder: String(config.placeholder ?? process.env.PLACEHOLDER ?? 'true') === 'true',
+      forward: String(config.forward ?? process.env.FORWARD ?? 'true') === 'true',
       dataDir,
       authDir: config.authDir || path.join(dataDir, 'auth'),
     };
@@ -208,6 +212,8 @@ export class Bridge {
 
     // Owner control phrases, from his own messages, in any chat.
     if (fromMe) {
+      // Our own forward copies must never be answered as if he wrote them.
+      if (self && String(content.text || '').trim().startsWith(FORWARD_PREFIX)) return;
       const control = parseControl(content.text);
       if (control) {
         this.applyControl(control, jid, content.text);
@@ -243,11 +249,27 @@ export class Bridge {
     });
     console.log(`[bridge] in  ${event.id} ${senderNumber || jid} : ${String(content.text).slice(0, 60)}`);
 
+    if (this.cfg.forward && !isGroup && !self && !fromMe) {
+      await this.forwardToOwner({ senderName: msg.pushName, senderNumber, text: content.text }).catch(() => {});
+    }
+
     const presenceJids = [jid];
     for (const alt of [key.remoteJidAlt, key.participantAlt]) {
       if (alt && !presenceJids.includes(alt)) presenceJids.push(alt);
     }
     await this.maybeAutoReply({ jid, content, senderName: msg.pushName, isSelf: self, isGroup, stale, quotedId: key.id, eventId: event.id, presenceJids });
+  }
+
+  /** Copy an incoming DM into his own chat: who wrote, their number, what they said. */
+  async forwardToOwner({ senderName, senderNumber, text }) {
+    if (!this.cfg.ownerNumber || !this.sock) return null;
+    const target = `${this.cfg.ownerNumber}@s.whatsapp.net`;
+    const who = `${String(senderName || 'حد').replace(/\s+/g, ' ').trim().slice(0, 60)}${senderNumber ? ` (+${senderNumber})` : ''}`;
+    const body = `${FORWARD_PREFIX} ${who}\n${String(text || '').slice(0, 800)}`;
+    const sent = await this.sock.sendMessage(target, { text: body });
+    if (sent?.key?.id) this.sentIds.add(sent.key.id);
+    this.store.addEvent({ kind: 'control', event: 'forwarded', chat_id: target, text: who.slice(0, 80) });
+    return sent;
   }
 
   /** Decide whether this message deserves an automatic answer, then answer it. */
