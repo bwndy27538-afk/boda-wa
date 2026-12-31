@@ -16,6 +16,7 @@ import { parseControl } from './commands.js';
 import { generateReply, loadPersona, loadFacts } from './reply.js';
 import { ReplyEngine } from './providers.js';
 import { ChatMemory } from './memory.js';
+import { parseSongRequest, searchTracks, downloadTrack, pickBest, formatDuration } from './songs.js';
 
 const MAX_AGE_SECONDS = Number(process.env.MAX_AGE_SECONDS || 150);
 const MIN_GAP_MS = Number(process.env.MIN_GAP_MS || 5000);
@@ -249,6 +250,15 @@ export class Bridge {
     });
     console.log(`[bridge] in  ${event.id} ${senderNumber || jid} : ${String(content.text).slice(0, 60)}`);
 
+    // In his own chat "ي بودا هات اغنيه <اسم>" is a song request, not a chat message.
+    if (self && !isGroup) {
+      const want = parseSongRequest(content.text);
+      if (want) {
+        await this.handleSong(jid, want).catch((e) => console.log(`[song] failed: ${e?.message || e}`));
+        return;
+      }
+    }
+
     if (this.cfg.forward && !isGroup && !self && !fromMe) {
       await this.forwardToOwner({ senderName: msg.pushName, senderNumber, text: content.text }).catch(() => {});
     }
@@ -258,6 +268,50 @@ export class Bridge {
       if (alt && !presenceJids.includes(alt)) presenceJids.push(alt);
     }
     await this.maybeAutoReply({ jid, content, senderName: msg.pushName, isSelf: self, isGroup, stale, quotedId: key.id, eventId: event.id, presenceJids });
+  }
+
+  /** "هات اغنيه ..." in his own chat: find the track and send it as an audio file. */
+  async handleSong(jid, { query }) {
+    const say = (text) => this.sock.sendMessage(jid, { text: `${text}\n\n${this.cfg.signature}` });
+    if (!query) {
+      await say('اكتب اسم الأغنية أو المطرب بعد "هات اغنيه"');
+      return;
+    }
+    let results = [];
+    try {
+      results = await searchTracks(query, 10);
+    } catch (e) {
+      this.store.addEvent({ kind: 'alert', chat_id: jid, text: `song search failed: ${e?.message || e}` });
+    }
+    const track = pickBest(results, query);
+    if (!track) {
+      await say('مش لاقي الأغنية دي، جرب اسم تاني');
+      return;
+    }
+    this.store.addEvent({ kind: 'control', event: 'song', chat_id: jid, text: `${track.title} — ${track.artist}`.slice(0, 100) });
+    let audio;
+    try {
+      audio = await downloadTrack(track.id);
+    } catch (e) {
+      this.store.addEvent({ kind: 'alert', chat_id: jid, text: `song download failed: ${e?.message || e}` });
+      await say('مش لاقيها تنزل دلوقتي، جرب تاني');
+      return;
+    }
+    const details = `🎵 ${track.title}\n👤 ${track.artist}\n⏱️ ${formatDuration(track.seconds)}`;
+    if (track.artwork) {
+      await this.sock
+        .sendMessage(jid, { image: { url: track.artwork }, caption: details })
+        .catch(() => this.sock.sendMessage(jid, { text: details }));
+    } else {
+      await this.sock.sendMessage(jid, { text: details });
+    }
+    const fileName = `${(track.title || 'song').replace(/[\\/:*?"<>|]/g, ' ').trim().slice(0, 60)}.${audio.ext}`;
+    await this.sock.sendMessage(jid, {
+      audio: audio.buffer,
+      mimetype: audio.mime,
+      fileName,
+      ptt: false,
+    });
   }
 
   /** Copy an incoming DM into his own chat: who wrote, their number, what they said. */
