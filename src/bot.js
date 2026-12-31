@@ -274,6 +274,16 @@ export class Bridge {
     for (const alt of [key.remoteJidAlt, key.participantAlt]) {
       if (alt && !presenceJids.includes(alt)) presenceJids.push(alt);
     }
+    // Someone else asking for a song in a one-to-one chat gets the song, not a chat reply.
+    if (!fromMe && !isGroup && !self) {
+      const want = parseSongRequest(content.text);
+      if (want) {
+        this.store.addEvent({ kind: 'control', event: 'branch', chat_id: jid, text: `song (from them): ${want.query || '(no name)'}`.slice(0, 90) });
+        await this.handleSong(jid, want).catch((e) => console.log(`[song] failed: ${e?.message || e}`));
+        return;
+      }
+    }
+
     await this.maybeAutoReply({ jid, content, senderName: msg.pushName, isSelf: self, isGroup, stale, quotedId: key.id, eventId: event.id, presenceJids });
   }
 
@@ -284,9 +294,18 @@ export class Bridge {
       await say('اكتب اسم الأغنية أو المطرب بعد "هات اغنيه"');
       return;
     }
-    // A visible line that tells him where the download got to, the way Cosmos did it.
+    // A bar that visibly fills while it works, the way Cosmos did it.
     let progress = null;
-    const step = async (text) => {
+    let lastEdit = 0;
+    const bar = (ratio) => {
+      const filled = Math.max(0, Math.min(5, Math.round(ratio * 5)));
+      return `🎧 بحمل ${'▰'.repeat(filled)}${'▱'.repeat(5 - filled)} ${Math.round(ratio * 100)}%`;
+    };
+    const step = async (ratio, note = '', force = false) => {
+      const now = Date.now();
+      if (!force && now - lastEdit < 700) return;
+      lastEdit = now;
+      const text = `${bar(ratio)}${note ? `\n${note}` : ''}`;
       try {
         if (!progress) progress = await this.sock.sendMessage(jid, { text });
         else await this.sock.sendMessage(jid, { text, edit: progress.key });
@@ -294,7 +313,7 @@ export class Bridge {
         progress = null;
       }
     };
-    await step('🎧 بحمل…');
+    await step(0.05, 'بدور عليها', true);
     let results = [];
     try {
       results = await searchTracks(query, 10);
@@ -303,22 +322,24 @@ export class Bridge {
     }
     const track = pickBest(results, query);
     if (!track) {
-      await step('🎧 بحمل… مش لاقيها');
+      await step(1, 'مش لاقيها', true);
       await say('مش لاقي الأغنية دي، جرب اسم تاني');
+      if (progress) await this.sock.sendMessage(jid, { delete: progress.key }).catch(() => {});
       return;
     }
-    await step(`🎧 بحمل… لاقيتها: ${track.title.slice(0, 40)}`);
+    await step(0.2, `لاقيتها: ${track.title.slice(0, 40)}`, true);
     this.store.addEvent({ kind: 'control', event: 'song', chat_id: jid, text: `${track.title} — ${track.artist}`.slice(0, 100) });
     let audio;
     try {
-      await step('🎧 بحمل… بجيب الملف');
-      audio = await downloadTrack(track.id);
+      audio = await downloadTrack(track.id, (ratio) => {
+        step(0.2 + ratio * 0.75, 'بجيب الملف').catch(() => {});
+      });
     } catch (e) {
       this.store.addEvent({ kind: 'alert', chat_id: jid, text: `song download failed: ${e?.message || e}` });
       await say('مش لاقيها تنزل دلوقتي، جرب تاني');
       return;
     }
-    await step('🎧 بحمل… جاهزة');
+    await step(0.99, 'خلصت، ببعتلك', true);
     const details = `🎵 ${track.title}\n👤 ${track.artist}\n⏱️ ${formatDuration(track.seconds)}`;
     if (track.artwork) {
       await this.sock

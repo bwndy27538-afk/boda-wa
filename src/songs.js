@@ -71,7 +71,7 @@ export async function searchTracks(query, limit = 10) {
 }
 
 /** Download one track as a playable m4a buffer. */
-export async function downloadTrack(id) {
+export async function downloadTrack(id, onProgress = null) {
   const cid = await clientId();
   const track = JSON.parse(await getText(`https://api-v2.soundcloud.com/tracks/${id}?client_id=${cid}`));
   const transcodings = ((track.media && track.media.transcodings) || []).filter((x) => x && x.url);
@@ -101,11 +101,20 @@ export async function downloadTrack(id) {
   const parts = [];
   if (mapUri) parts.push(await getBuffer(absolute(mapUri)));
   let total = parts.reduce((n, b) => n + b.length, 0);
+  let done = 0;
   for (const seg of segments) {
     const chunk = await getBuffer(absolute(seg));
     total += chunk.length;
     if (total > MAX_BYTES) throw new Error('track too large');
     parts.push(chunk);
+    done += 1;
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress(done / segments.length);
+      } catch {
+        // a broken progress hook must never break the download
+      }
+    }
   }
   return { buffer: Buffer.concat(parts), mime: 'audio/mp4', ext: 'm4a' };
 }
