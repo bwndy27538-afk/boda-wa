@@ -222,7 +222,22 @@ export class Bridge {
         return;
       }
     }
-    if (fromMe && !self) return; // his own outgoing message to someone else
+    // His song request counts wherever he types it: his own chat, or a chat with a friend.
+    if (fromMe && !isGroup) {
+      const want = parseSongRequest(content.text);
+      if (want) {
+        this.store.addEvent({ kind: 'control', event: 'branch', chat_id: jid, text: `song: ${want.query || '(no name)'}`.slice(0, 90) });
+        await this.handleSong(jid, want).catch((e) => console.log(`[song] failed: ${e?.message || e}`));
+        return;
+      }
+    }
+    if (fromMe && !self) {
+      // Visible in the log so a command typed in a friend's chat is never a mystery.
+      if (/بودا|اغني|أغني|اسكت|اتكلم/.test(String(content.text || ''))) {
+        this.store.addEvent({ kind: 'control', event: 'branch', chat_id: jid, text: `own message, no handler: ${String(content.text).slice(0, 60)}` });
+      }
+      return; // his own outgoing message to someone else
+    }
 
     const participant = key.participant || (isGroup ? null : jid);
     const altJid = key.participantAlt || key.remoteJidAlt || null;
@@ -251,15 +266,6 @@ export class Bridge {
     });
     console.log(`[bridge] in  ${event.id} ${senderNumber || jid} : ${String(content.text).slice(0, 60)}`);
 
-    // In his own chat "ي بودا هات اغنيه <اسم>" is a song request, not a chat message.
-    if (self && !isGroup) {
-      const want = parseSongRequest(content.text);
-      if (want) {
-        await this.handleSong(jid, want).catch((e) => console.log(`[song] failed: ${e?.message || e}`));
-        return;
-      }
-    }
-
     if (this.cfg.forward && !isGroup && !self && !fromMe) {
       await this.forwardToOwner({ senderName: msg.pushName, senderNumber, text: content.text }).catch(() => {});
     }
@@ -278,6 +284,17 @@ export class Bridge {
       await say('اكتب اسم الأغنية أو المطرب بعد "هات اغنيه"');
       return;
     }
+    // A visible line that tells him where the download got to, the way Cosmos did it.
+    let progress = null;
+    const step = async (text) => {
+      try {
+        if (!progress) progress = await this.sock.sendMessage(jid, { text });
+        else await this.sock.sendMessage(jid, { text, edit: progress.key });
+      } catch {
+        progress = null;
+      }
+    };
+    await step('🎧 بحمل…');
     let results = [];
     try {
       results = await searchTracks(query, 10);
@@ -286,18 +303,22 @@ export class Bridge {
     }
     const track = pickBest(results, query);
     if (!track) {
+      await step('🎧 بحمل… مش لاقيها');
       await say('مش لاقي الأغنية دي، جرب اسم تاني');
       return;
     }
+    await step(`🎧 بحمل… لاقيتها: ${track.title.slice(0, 40)}`);
     this.store.addEvent({ kind: 'control', event: 'song', chat_id: jid, text: `${track.title} — ${track.artist}`.slice(0, 100) });
     let audio;
     try {
+      await step('🎧 بحمل… بجيب الملف');
       audio = await downloadTrack(track.id);
     } catch (e) {
       this.store.addEvent({ kind: 'alert', chat_id: jid, text: `song download failed: ${e?.message || e}` });
       await say('مش لاقيها تنزل دلوقتي، جرب تاني');
       return;
     }
+    await step('🎧 بحمل… جاهزة');
     const details = `🎵 ${track.title}\n👤 ${track.artist}\n⏱️ ${formatDuration(track.seconds)}`;
     if (track.artwork) {
       await this.sock
@@ -313,6 +334,8 @@ export class Bridge {
       fileName,
       ptt: false,
     });
+    if (progress) await this.sock.sendMessage(jid, { delete: progress.key }).catch(() => {});
+    this.store.addEvent({ kind: 'control', event: 'song_sent', chat_id: jid, text: `${track.title.slice(0, 50)} ${(audio.buffer.length / 1e6).toFixed(1)}MB` });
   }
 
   /**
